@@ -2,9 +2,9 @@ name: Ontario Flip Sniper
 
 on:
   schedule:
-    # Runs every hour at minute 17 (avoids top-of-the-hour GitHub queue delays)
-    - cron: "17 * * * *"
-  workflow_dispatch: # Allows manual 1-tap runs from the GitHub phone app
+    - cron: "10 7-21 * * *"
+      timezone: "America/Toronto"
+  workflow_dispatch:
 
 permissions:
   contents: write
