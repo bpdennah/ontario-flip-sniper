@@ -467,3 +467,230 @@ def evaluate_chairs(mcfg: dict, items: list[dict], seen: set, watchlist: dict, s
             aeron_note = ""
 
         # Skip generic unlabeled sleepers if visio
+        # Skip generic unlabeled sleepers if vision is off and price > $75 to avoid junk spam
+        if tier == "sleeper" and not use_vision and (effective_price is None or effective_price > 75):
+            continue
+
+        price_str = f"${raw_price:.0f} CAD" if raw_price is not None else "Check Price"
+        if item["source"] == "MaxSold" and raw_price is not None:
+            price_str += f" (~${effective_price:.0f} all-in)"
+        elif item["source"] == "HiBid ON" and raw_price is not None:
+            price_str += " (+BP/HST)"
+
+        # Field-guide vision screening (when enabled)
+        status_tag = "TENTATIVE"
+        ai_lines = []
+        if use_vision and item.get("image"):
+            v = vision_screen_chair(item["title"], price_str, item["image"])
+            if v:
+                if not v.get("is_target") or v.get("confidence") == "REJECT":
+                    seen.add(item["id"])
+                    continue
+                status_tag = v.get("confidence", "TENTATIVE")
+                if v.get("detected_model"):
+                    ai_lines.append(f"Photo ID: {v['detected_model']} ({v.get('cues_seen', '')})")
+                if v.get("verify_in_full_photos"):
+                    ai_lines.append(f"Verify: {v['verify_in_full_photos']}")
+                if v.get("condition_flags") and v["condition_flags"].lower() != "none":
+                    ai_lines.append(f"Condition Red Flag: {v['condition_flags']}")
+        else:
+            ai_lines.append("Verify: Seller label tentative — confirm field-guide tells & damage in full photos")
+
+        scam_tells = detect_scam_tells(item["title"], item.get("desc", ""), effective_price, cap)
+        prefix = "⚠️ SCAM-SUSPECT | " if scam_tells else f"[{status_tag}] "
+        geo_tag = classify_geo(item["location"], item["title"], geo_tiers)
+
+        body_lines = [
+            f"{item['title']}",
+            f"Candidate: {rule['name']} (Cap: ${cap})",
+            f"Price: {price_str} | Floor: {rule['floor']}",
+            f"Pickup: {geo_tag} ({item['source']})",
+        ]
+        if aeron_note:
+            body_lines.append(f"Aeron Rule: {aeron_note}")
+        if scam_tells:
+            body_lines.append(f"Scam Tells: {', '.join(scam_tells)} — check seller account age & ratings!")
+        body_lines.extend(ai_lines)
+
+        send_ntfy(
+            title=f"{prefix}{price_str} — {rule['name']}",
+            message="\n".join(body_lines),
+            click_url=item["url"],
+            image_url=item.get("image", ""),
+            tag="warning" if scam_tells else mcfg.get("ntfy_tag", "chair"),
+            priority=5 if status_tag == "FIRM" and not scam_tells else 4,
+        )
+        seen.add(item["id"])
+        watchlist.pop(item["id"], None)
+        sent += 1
+
+    return sent
+
+
+def run_reprice_watch(watchlist: dict, seen: set, geo_tiers: dict) -> int:
+    """At noon & 7pm Toronto time, re-check Kijiji watched listings for drops to <= cap."""
+    sent = 0
+    now_ts = int(time.time())
+    to_remove = []
+
+    for wid, entry in list(watchlist.items())[:25]:
+        if now_ts - entry.get("added_ts", now_ts) > 21 * 86400:
+            to_remove.append(wid)
+            continue
+        if wid in seen or entry.get("source") != "Kijiji":
+            continue
+
+        try:
+            resp = requests.get(entry["url"], headers=HEADERS, timeout=15)
+            if resp.status_code == 404:
+                to_remove.append(wid)
+                continue
+            if resp.status_code != 200:
+                continue
+            soup = BeautifulSoup(resp.text, "html.parser")
+            meta_price = soup.find("meta", {"property": "product:price:amount"})
+            new_price = parse_price(meta_price.get("content")) if meta_price else None
+            if new_price is None:
+                m = re.search(r'"price"\s*:\s*"?(\d+(?:\.\d{1,2})?)"?', resp.text)
+                new_price = float(m.group(1)) if m else None
+
+            if new_price is not None and new_price <= entry["cap"]:
+                geo_tag = classify_geo(entry["location"], entry["title"], geo_tiers)
+                msg = (
+                    f"{entry['title']}\n"
+                    f"Dropped: ${entry['last_price']:.0f} → ${new_price:.0f} CAD (Cap: ${entry['cap']})\n"
+                    f"Floor: {entry['floor']} | Pickup: {geo_tag}"
+                )
+                send_ntfy(
+                    title=f"[REPRICE DROP] ${new_price:.0f} — {entry['model']}",
+                    message=msg,
+                    click_url=entry["url"],
+                    image_url=entry.get("image", ""),
+                    tag="chart_with_downwards_trend",
+                    priority=5,
+                )
+                seen.add(wid)
+                to_remove.append(wid)
+                sent += 1
+            elif new_price is not None:
+                entry["last_price"] = new_price
+            time.sleep(1.0)
+        except Exception as exc:
+            print(f"[WARN] Watchlist check failed ({wid}): {exc}")
+
+    for wid in to_remove:
+        watchlist.pop(wid, None)
+    return sent
+
+
+def evaluate_cards(mcfg: dict, items: list[dict], seen: set, settings: dict) -> int:
+    sent = 0
+    max_alerts = settings.get("max_alerts_per_run", 15)
+    for item in items:
+        if sent >= max_alerts:
+            break
+        if item["id"] in seen:
+            continue
+        title_l = item["title"].lower()
+        if any(bad in title_l for bad in mcfg.get("exclude_keywords", [])):
+            continue
+        if not any(kw in title_l for kw in mcfg.get("brand_keywords", []) + mcfg.get("sleeper_keywords", [])):
+            continue
+        raw_price = item["price"]
+        eff = (raw_price * 1.18 * 1.13) if (raw_price is not None and item["source"] == "MaxSold") else raw_price
+        if eff is not None and eff > mcfg["max_price"]:
+            continue
+
+        price_str = f"${raw_price:.0f} CAD" if raw_price is not None else "Check Price"
+        if item["source"] == "MaxSold" and raw_price is not None:
+            price_str += f" (~${eff:.0f} all-in)"
+
+        send_ntfy(
+            title=f"[{mcfg['label']}] {price_str} - {item['source']}",
+            message=f"{item['title']}\nPrice: {price_str}\nSource: {item['source']} ({item['location']})",
+            click_url=item["url"],
+            image_url=item.get("image", ""),
+            tag=mcfg.get("ntfy_tag", "video_game"),
+        )
+        seen.add(item["id"])
+        sent += 1
+    return sent
+
+
+def main() -> None:
+    with open("config.yaml", "r", encoding="utf-8") as f:
+        full_cfg = yaml.safe_load(f)
+
+    settings = full_cfg["settings"]
+    tz = ZoneInfo(settings.get("timezone", "America/Toronto"))
+    now_local = datetime.now(tz)
+    is_manual = EVENT_NAME == "workflow_dispatch"
+
+    if not is_manual and not (settings["active_start_hour"] <= now_local.hour <= settings["active_end_hour"]):
+        print(f"[QUIET] {now_local.strftime('%H:%M %Z')} is outside 7am–10pm active window. Exiting.")
+        return
+
+    run_full_3centre = is_manual or (now_local.hour in settings.get("full_sweep_hours", [9, 17]))
+    run_reprice = is_manual or (now_local.hour in settings.get("reprice_watch_hours", [12, 19]))
+    print(f"[START] {now_local.strftime('%Y-%m-%d %H:%M %Z')} | 3-Centre: {run_full_3centre} | RepriceWatch: {run_reprice}")
+
+    seen = set(load_json(SEEN_FILE, []))
+    watchlist = load_json(WATCHLIST_FILE, {})
+    geo_tiers = settings.get("geo_tiers", {})
+    allowed_cities = (
+        geo_tiers.get("hamilton_local", [])
+        + geo_tiers.get("commute_corridor", [])
+        + (geo_tiers.get("tough_pickup", []) if run_full_3centre else [])
+    )
+    max_age = settings.get("max_listing_age_days", 2)
+    total_sent = 0
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(user_agent=HEADERS["User-Agent"])
+        page = context.new_page()
+
+        ccfg = full_cfg["monitors"]["office_chairs"]
+        chair_items = []
+        kijiji_brand_urls = list(ccfg.get("kijiji_brand_hamilton", []))
+        if run_full_3centre:
+            kijiji_brand_urls.extend(ccfg.get("kijiji_brand_gta", []))
+        chair_items.extend(scrape_kijiji(kijiji_brand_urls, max_age))
+        chair_items.extend(scrape_hibid(page, ccfg.get("hibid_brand_queries", [])))
+        chair_items.extend(scrape_maxsold(page, ccfg.get("maxsold_keywords", []), allowed_cities))
+        if ccfg.get("check_gcsurplus"):
+            chair_items.extend(scrape_gcsurplus(page, allowed_cities))
+
+        kijiji_generic_urls = list(ccfg.get("kijiji_generic_hamilton", []))
+        if run_full_3centre:
+            kijiji_generic_urls.extend(ccfg.get("kijiji_generic_gta", []))
+        chair_items.extend(scrape_kijiji(kijiji_generic_urls, max_age))
+        chair_items.extend(scrape_hibid(page, ccfg.get("hibid_generic_queries", [])))
+
+        unique_chairs = list({item["id"]: item for item in chair_items}.values())
+        print(f"[INFO] office_chairs: scanned {len(unique_chairs)} unique listings")
+        total_sent += evaluate_chairs(ccfg, unique_chairs, seen, watchlist, settings)
+
+        if run_reprice and watchlist:
+            print(f"[INFO] reprice_watch: checking {len(watchlist)} watched over-cap chairs")
+            total_sent += run_reprice_watch(watchlist, seen, geo_tiers)
+
+        rcfg = full_cfg["monitors"]["cards_and_retro"]
+        retro_items = []
+        retro_items.extend(scrape_kijiji(rcfg.get("kijiji_urls", []), max_age))
+        retro_items.extend(scrape_hibid(page, rcfg.get("hibid_queries", [])))
+        retro_items.extend(scrape_maxsold(page, rcfg.get("maxsold_keywords", []), allowed_cities))
+
+        unique_retro = list({item["id"]: item for item in retro_items}.values())
+        print(f"[INFO] cards_and_retro: scanned {len(unique_retro)} unique listings")
+        total_sent += evaluate_cards(rcfg, unique_retro, seen, settings)
+
+        browser.close()
+
+    save_json(SEEN_FILE, sorted(seen)[-5000:])
+    save_json(WATCHLIST_FILE, watchlist)
+    print(f"[DONE] Sent {total_sent} new alerts. Watchlist size: {len(watchlist)}")
+
+
+if __name__ == "__main__":
+    main()
