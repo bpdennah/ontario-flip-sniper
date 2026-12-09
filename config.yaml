@@ -1,0 +1,154 @@
+settings:
+  # Set to true once you add a GEMINI_API_KEY secret to screen cheap generic chairs/card boxes
+  enable_vision_filter: false
+  max_alerts_per_run: 15
+  # Cities/regions you are willing to drive to for auction pickups
+  ontario_pickup_zones:
+    - hamilton
+    - burlington
+    - oakville
+    - dundas
+    - ancaster
+    - stoney creek
+    - waterdown
+    - grimsby
+    - st. catharines
+    - niagara
+    - mississauga
+    - milton
+    - cambridge
+    - kitchener
+    - waterloo
+    - guelph
+    - brantford
+
+monitors:
+  office_chairs:
+    label: "Chair Flip"
+    ntfy_tag: "chair"
+    max_price: 200
+    sleeper_max_price: 75
+    # Exact high-margin brands/models (always alerts if under max_price)
+    brand_keywords:
+      - "herman miller"
+      - "aeron"
+      - "mirra"
+      - "embody"
+      - "steelcase"
+      - "gesture"
+      - "leap"
+      - "amia"
+      - "nightingale"
+      - "cxo"
+      - "haworth"
+      - "fern"
+      - "zody"
+      - "soji"
+      - "humanscale"
+      - "allsteel"
+      - "acuity"
+      - "knoll"
+      - "teknion"
+      - "ergocentric"
+    # Generic titles to catch mislabeled steals (best paired with enable_vision_filter: true)
+    sleeper_keywords:
+      - "mesh office chair"
+      - "ergonomic office chair"
+      - "commercial office chair"
+    exclude_keywords:
+      - "wanted"
+      - "wtb"
+      - "iso"
+      - "gaming chair"
+      - "ikea"
+      - "staples"
+      - "bar stool"
+      - "dining chair"
+      - "arm pads only"
+      - "casters only"
+    kijiji_urls:
+      # Hamilton & nearby Kijiji search URLs (paste any Kijiji URL from your phone browser here)
+      - "https://www.kijiji.ca/b-chair-recliner/hamilton/office-chair/k0c245l80014"
+      - "https://www.kijiji.ca/b-hamilton/herman-miller/k0l80014"
+      - "https://www.kijiji.ca/b-hamilton/steelcase/k0l80014"
+      - "https://www.kijiji.ca/b-chair-recliner/oakville-halton-region/office-chair/k0c245l1700277"
+    hibid_queries:
+      - "herman miller"
+      - "steelcase"
+      - "nightingale chair"
+      - "office chair"
+    maxsold_keywords:
+      - "herman miller"
+      - "steelcase"
+      - "nightingale"
+      - "haworth"
+      - "ergonomic chair"
+      - "mesh office chair"
+    check_gcsurplus: true
+
+  cards_and_retro:
+    label: "Cards & Retro"
+    ntfy_tag: "video_game"
+    max_price: 150
+    brand_keywords:
+      - "pokemon"
+      - "pokémon"
+      - "yu-gi-oh"
+      - "yugioh"
+      - "magic the gathering"
+      - "mtg"
+      - "trading card lot"
+      - "card binder"
+      - "gamecube"
+      - "nintendo 64"
+      - "n64"
+      - "super nintendo"
+      - "snes"
+      - "game boy"
+      - "gameboy"
+      - "nintendo ds"
+      - "3ds"
+      - "switch 2"
+      - "zelda"
+    sleeper_keywords:
+      - "box of cards"
+      - "old video games"
+      - "nintendo lot"
+    exclude_keywords:
+      - "wanted"
+      - "wtb"
+      - "buying"
+      - "proxy"
+      - "repro"
+      - "replica"
+      - "fake"
+      - "empty box"
+      - "case only"
+      - "manual only"
+      - "plush"
+      - "poster"
+      - "code card"
+      - "sports cards"
+      - "hockey cards"
+      - "baseball cards"
+    kijiji_urls:
+      - "https://www.kijiji.ca/b-hamilton/pokemon-cards/k0l80014"
+      - "https://www.kijiji.ca/b-hamilton/yugioh/k0l80014"
+      - "https://www.kijiji.ca/b-hamilton/gamecube/k0l80014"
+      - "https://www.kijiji.ca/b-hamilton/n64/k0l80014"
+    hibid_queries:
+      - "pokemon cards"
+      - "yugioh"
+      - "magic the gathering"
+      - "nintendo"
+      - "gamecube"
+    maxsold_keywords:
+      - "pokemon"
+      - "yu-gi-oh"
+      - "yugioh"
+      - "magic the gathering"
+      - "trading card"
+      - "nintendo"
+      - "gamecube"
+      - "game boy"
+    check_gcsurplus: false
