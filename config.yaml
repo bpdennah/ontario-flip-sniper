@@ -1,7 +1,8 @@
 settings:
   timezone: "America/Toronto"
-  active_start_hour: 7        # 7am Toronto time
-  active_end_hour: 22         # 10pm Toronto time
+  active_start_hour: 7        # 7:00am Toronto time
+  active_end_hour: 21         # 9:30pm Toronto time cutoff
+  active_end_minute: 30
   full_sweep_hours: [9, 17]   # 9am & 5pm: Hamilton + North York + Markham
   reprice_watch_hours: [12, 19] # Noon & 7pm: check over-cap watchlist for drops
   max_listing_age_days: 2
