@@ -1,0 +1,41 @@
+name: Ontario Flip Sniper
+
+on:
+  schedule:
+    # Runs every hour at minute 17 (avoids top-of-the-hour GitHub queue delays)
+    - cron: "17 * * * *"
+  workflow_dispatch: # Allows manual 1-tap runs from the GitHub phone app
+
+permissions:
+  contents: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies & Chromium
+        run: |
+          pip install -r requirements.txt
+          playwright install chromium
+
+      - name: Run monitors
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python monitor.py
+
+      - name: Save seen listing IDs
+        run: |
+          git config user.name "Flip Sniper Bot"
+          git config user.email "actions@github.com"
+          git add seen_ids.json
+          git diff --staged --quiet || git commit -m "Update seen listings [skip ci]"
+          git push
