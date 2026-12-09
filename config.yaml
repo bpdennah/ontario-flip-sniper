@@ -7,7 +7,7 @@ settings:
   max_listing_age_days: 2
   max_alerts_per_run: 15
   # Set to true after adding a free GEMINI_API_KEY secret to enable Firm/Tentative photo ID
-  enable_vision_filter: false
+  enable_vision_filter: true
 
   # Pickup geography tiers (used to tag alerts & filter MaxSold/GCSurplus)
   geo_tiers:
