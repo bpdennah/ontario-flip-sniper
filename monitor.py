@@ -2,7 +2,9 @@ import json
 import os
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote_plus, urljoin
+from zoneinfo import ZoneInfo
 
 import requests
 import yaml
@@ -10,8 +12,10 @@ from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
 
 SEEN_FILE = "seen_ids.json"
+WATCHLIST_FILE = "watchlist.json"
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+EVENT_NAME = os.environ.get("GITHUB_EVENT_NAME", "manual")
 
 HEADERS = {
     "User-Agent": (
@@ -21,37 +25,110 @@ HEADERS = {
     "Accept-Language": "en-CA,en;q=0.9",
 }
 
+CHAIR_FIELD_GUIDE_PROMPT = """
+You are auditing a secondhand office chair listing photo for an experienced Ontario chair flipper.
+Never trust the seller's title alone — seller labels are tentative until proven by photo tells.
 
-def load_seen() -> set:
-    if os.path.exists(SEEN_FILE):
-        with open(SEEN_FILE, "r", encoding="utf-8") as f:
-            return set(json.load(f))
-    return set()
+ONLY THESE MODELS ARE TARGETS:
+- Steelcase: Gesture, Leap V1, Leap V2, Amia, Think (REJECT Steelcase Series 1!)
+- Herman Miller: Aeron, Mirra 1/2, Sayl, Celle, Embody, Cosm, Lino, Verus
+- Nightingale: CXO 6200D only
+- Haworth: Fern, Zody, Soji only (REJECT Very and X99!)
+- Humanscale: Freedom high-back with headrest only (REJECT Diffrient World, Smart, Liberty!)
+- Teknion/Okamura: Contessa
+
+FIELD-GUIDE TELLS REQUIRED FOR "FIRM" ID:
+- Leap: LiveBack curved spine + 4D arms / Steelcase badge
+- Think: horizontal flexor wire ribs + Steelcase arms/base (TRAP: ribbed mesh alone or white frame + ribbed mesh is often Series 1 or generic!)
+- Aeron: full Pellicle mesh seat & back + curved frame / PostureFit pad
+- Mirra: TriFlex perforated polymer lattice back + distinctive HM arms/base (TRAP: cheap Amazon taskers mimic lattice backs, especially under $25!)
+- Cosm: Y-spine visible through continuous mesh
+- CXO 6200D: large scale, wide backrest, huge oval foam seat pan, rear badge, T-shaped lumbar mechanism (NOTE: seller saying "fixed-height armrests" does NOT rule out CXO)
+- Zody: asymmetrical PAL lumbar adjustment pads on rear
+- Contessa: polished aluminum frame/chassis + fine mesh back + paddle controls in armrests
+- TRAP: perforated polymer back alone does NOT separate Embody from Mirra 1.
+
+REJECT OUTRIGHT: budget foam taskers, flip-up-arm Amazon/Wayfair chairs, Staples Hyken/Dexley, gaming/racing bucket seats, stools, guest/meeting chairs, parts/accessories.
+
+Listing Title: {title}
+Listed Price: {price}
+
+Reply ONLY in valid JSON:
+{{
+  "is_target": true/false,
+  "confidence": "FIRM" | "TENTATIVE" | "REJECT",
+  "detected_model": "Best model name or Unknown",
+  "cues_seen": "Short visual tells seen in thumbnail",
+  "verify_in_full_photos": "Exact tell to check in full-size photos (empty if FIRM)",
+  "condition_flags": "Any visible damage, torn mesh, missing arms, stains, or None"
+}}
+"""
 
 
-def save_seen(seen: set) -> None:
-    # Keep file compact (last 5,000 seen listings)
-    trimmed = sorted(seen)[-5000:]
-    with open(SEEN_FILE, "w", encoding="utf-8") as f:
-        json.dump(trimmed, f, indent=2)
+def load_json(path: str, default):
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return default
+    return default
 
 
-def parse_price(raw) -> float | None:
+def save_json(path: str, data) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+
+
+def parse_price(raw, is_cents: bool = False) -> float | None:
     if raw is None:
         return None
     if isinstance(raw, (int, float)):
-        # Kijiji Apollo cache often stores prices in cents (e.g., 7500 -> $75.00)
-        return float(raw) / 100.0 if raw >= 1000 and raw % 100 == 0 else float(raw)
+        return float(raw) / 100.0 if is_cents else float(raw)
     text = str(raw).replace(",", "")
     if "free" in text.lower():
         return 0.0
-    m = re.search(r"(\d+(?:\.\d{1,2})?)", text)
+    m = re.search(r"\$?\s*(\d+(?:\.\d{1,2})?)", text)
     return float(m.group(1)) if m else None
 
 
-def send_ntfy(title: str, message: str, click_url: str, image_url: str = "", tag: str = "moneybag") -> None:
+def is_within_age(iso_date: str | None, max_days: int) -> bool:
+    if not iso_date:
+        return True
+    try:
+        dt = datetime.fromisoformat(iso_date.replace("Z", "+00:00"))
+        return (datetime.now(timezone.utc) - dt) <= timedelta(days=max_days)
+    except Exception:
+        return True
+
+
+def classify_geo(location: str, title: str, geo_tiers: dict) -> str:
+    hay = f"{location} {title}".lower()
+    if any(c in hay for c in geo_tiers.get("hamilton_local", [])):
+        return "Hamilton Local (Best)"
+    if any(c in hay for c in geo_tiers.get("commute_corridor", [])):
+        return "Commute Corridor (Mon/Tue/Thu)"
+    if any(c in hay for c in geo_tiers.get("tough_pickup", [])):
+        return "Tough Pickup"
+    return location or "Ontario (Check Pickup)"
+
+
+def detect_scam_tells(title: str, desc: str, price: float | None, cap: float) -> list[str]:
+    text = f"{title} {desc}".lower()
+    tells = []
+    if any(k in text for k in ["can deliver", "free delivery", "delivery available", "delivery offered"]):
+        tells.append("delivery offered")
+    if any(k in text for k in ["multiple available", "several available", "many available", "in stock", "bulk available"]):
+        tells.append("multi-unit claim")
+    if "perfect condition" in text or "brand new" in text:
+        if price is not None and cap >= 300 and price <= cap * 0.55:
+            tells.append("too-good-to-be-true 'perfect/new' price")
+    return tells
+
+
+def send_ntfy(title: str, message: str, click_url: str, image_url: str = "", tag: str = "moneybag", priority: int = 4) -> None:
     if not NTFY_TOPIC:
-        print(f"[DRY RUN] {title} | {message} | {click_url}")
+        print(f"[DRY RUN] {title}\n{message}\n{click_url}\n")
         return
 
     payload = {
@@ -60,7 +137,7 @@ def send_ntfy(title: str, message: str, click_url: str, image_url: str = "", tag
         "message": message,
         "click": click_url,
         "tags": [tag],
-        "priority": 4,
+        "priority": priority,
     }
     if image_url and image_url.startswith("http"):
         payload["attach"] = image_url
@@ -72,10 +149,9 @@ def send_ntfy(title: str, message: str, click_url: str, image_url: str = "", tag
         print(f"[WARN] ntfy send failed: {exc}")
 
 
-def vision_screen(monitor_key: str, title: str, image_url: str) -> tuple[bool, str]:
-    """Optional Gemini Vision check for vague sleeper listings."""
+def vision_screen_chair(title: str, price_str: str, image_url: str) -> dict | None:
     if not (GEMINI_API_KEY and image_url):
-        return True, ""
+        return None
     try:
         from google import genai
         from google.genai import types
@@ -83,22 +159,7 @@ def vision_screen(monitor_key: str, title: str, image_url: str) -> tuple[bool, s
         img_resp = requests.get(image_url, headers=HEADERS, timeout=12)
         img_resp.raise_for_status()
         client = genai.Client(api_key=GEMINI_API_KEY)
-
-        if monitor_key == "office_chairs":
-            prompt = (
-                f"Listing title: '{title}'. Look at this office chair photo. "
-                "Is this likely a high-end commercial ergonomic chair (Herman Miller, Steelcase, "
-                "Nightingale, Haworth, Humanscale, Allsteel, Knoll, Teknion, ErgoCentric) worth "
-                "flipping for $150+ CAD? Reply ONLY with JSON: "
-                '{"worth_it": true/false, "note": "short model guess"}'
-            )
-        else:
-            prompt = (
-                f"Listing title: '{title}'. Look at this photo of trading cards or video games. "
-                "Does it appear to contain vintage/collectible cards (Pokemon, Yu-Gi-Oh, MTG) or "
-                "retro Nintendo hardware/games rather than generic junk/sports bulk? Reply ONLY "
-                'with JSON: {"worth_it": true/false, "note": "short reason"}'
-            )
+        prompt = CHAIR_FIELD_GUIDE_PROMPT.format(title=title, price=price_str)
 
         res = client.models.generate_content(
             model="gemini-2.5-flash",
@@ -108,22 +169,26 @@ def vision_screen(monitor_key: str, title: str, image_url: str) -> tuple[bool, s
             ],
         )
         raw_txt = re.sub(r"```json|```", "", (res.text or "")).strip()
-        parsed = json.loads(raw_txt)
-        return bool(parsed.get("worth_it", False)), str(parsed.get("note", ""))
+        return json.loads(raw_txt)
     except Exception as exc:
-        print(f"[WARN] Vision screen skipped ({exc})")
-        return True, ""
+        print(f"[WARN] Chair vision skipped: {exc}")
+        return None
 
 
-def extract_kijiji_from_next_data(node, results: list) -> None:
-    """Recursively locate listing objects inside Kijiji's Next.js __NEXT_DATA__ blob."""
+def extract_kijiji_from_next_data(node, results: list, max_age_days: int) -> None:
     if isinstance(node, dict):
         url = node.get("url") or node.get("seoUrl") or ""
         title = node.get("title")
         if isinstance(title, str) and isinstance(url, str) and "/v-" in url:
+            if not is_within_age(node.get("activationDate"), max_age_days):
+                return
+
             price_obj = node.get("price")
             if isinstance(price_obj, dict):
-                price_val = parse_price(price_obj.get("amount") or price_obj.get("formattedAmount"))
+                if price_obj.get("formattedAmount"):
+                    price_val = parse_price(price_obj.get("formattedAmount"))
+                else:
+                    price_val = parse_price(price_obj.get("amount"), is_cents=True)
             else:
                 price_val = parse_price(price_obj)
 
@@ -146,19 +211,20 @@ def extract_kijiji_from_next_data(node, results: list) -> None:
                 "id": f"kijiji:{ad_id}",
                 "source": "Kijiji",
                 "title": title.strip(),
+                "desc": str(node.get("description") or "")[:300],
                 "price": price_val,
                 "location": loc or "Ontario",
                 "url": full_url,
                 "image": img,
             })
         for v in node.values():
-            extract_kijiji_from_next_data(v, results)
+            extract_kijiji_from_next_data(v, results, max_age_days)
     elif isinstance(node, list):
         for item in node:
-            extract_kijiji_from_next_data(item, results)
+            extract_kijiji_from_next_data(item, results, max_age_days)
 
 
-def scrape_kijiji(urls: list[str]) -> list[dict]:
+def scrape_kijiji(urls: list[str], max_age_days: int) -> list[dict]:
     items = []
     for url in urls:
         try:
@@ -170,10 +236,7 @@ def scrape_kijiji(urls: list[str]) -> list[dict]:
             script = soup.find("script", id="__NEXT_DATA__")
             found_here = []
             if script and script.string:
-                data = json.loads(script.string)
-                extract_kijiji_from_next_data(data, found_here)
-
-            # Lightweight HTML fallback if schema shifts
+                extract_kijiji_from_next_data(json.loads(script.string), found_here, max_age_days)
             if not found_here:
                 for a in soup.select('a[href*="/v-"]'):
                     title = a.get_text(" ", strip=True)
@@ -186,15 +249,16 @@ def scrape_kijiji(urls: list[str]) -> list[dict]:
                         "id": f"kijiji:{full_url.rstrip('/').split('/')[-1]}",
                         "source": "Kijiji",
                         "title": title,
+                        "desc": "",
                         "price": parse_price(parent_text),
                         "location": "Ontario",
                         "url": full_url,
                         "image": "",
                     })
             items.extend(found_here)
-            time.sleep(1.5)
+            time.sleep(1.2)
         except Exception as exc:
-            print(f"[WARN] Kijiji scrape error on {url}: {exc}")
+            print(f"[WARN] Kijiji error on {url}: {exc}")
     return items
 
 
@@ -204,53 +268,50 @@ def scrape_hibid(page, queries: list[str]) -> list[dict]:
         url = f"https://hibid.com/ontario/lots?q={quote_plus(q)}"
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=30000)
-            page.wait_for_timeout(3500)
+            page.wait_for_timeout(3000)
             soup = BeautifulSoup(page.content(), "html.parser")
             for a in soup.select('a[href*="/lot/"]'):
                 title = a.get_text(" ", strip=True)
                 href = a.get("href", "")
-                if len(title) < 4:
-                    continue
                 lot_match = re.search(r"/lot/(\d+)", href)
-                if not lot_match:
+                if len(title) < 4 or not lot_match:
                     continue
                 card = a.find_parent(["div", "article", "li"])
                 card_text = card.get_text(" ", strip=True) if card else ""
                 img_el = card.find("img") if card else None
-                img_url = (img_el.get("src") or img_el.get("data-src") or "") if img_el else ""
                 items.append({
                     "id": f"hibid:{lot_match.group(1)}",
                     "source": "HiBid ON",
                     "title": title,
+                    "desc": card_text[:250],
                     "price": parse_price(card_text),
                     "location": "Ontario",
                     "url": urljoin("https://hibid.com", href),
-                    "image": img_url,
+                    "image": (img_el.get("src") or img_el.get("data-src") or "") if img_el else "",
                 })
         except Exception as exc:
             print(f"[WARN] HiBid error for '{q}': {exc}")
     return items
 
 
-def scrape_maxsold(page, keywords: list[str], pickup_zones: list[str]) -> list[dict]:
+def scrape_maxsold(page, keywords: list[str], allowed_cities: list[str]) -> list[dict]:
     items = []
     try:
         page.goto("https://maxsold.com/canada/ontario", wait_until="domcontentloaded", timeout=30000)
-        page.wait_for_timeout(4000)
+        page.wait_for_timeout(3500)
         soup = BeautifulSoup(page.content(), "html.parser")
 
-        # Grab active Ontario auction links matching pickup zones
         auction_links = []
         for a in soup.select('a[href*="/auction/"]'):
-            txt = a.get_text(" ", strip=True).lower()
+            txt = a.get_text(" ", strip=True)
             href = urljoin("https://maxsold.com", a.get("href", ""))
-            if any(z in txt for z in pickup_zones) and href not in auction_links:
-                auction_links.append(href)
+            if any(z in txt.lower() for z in allowed_cities) and href not in [x[0] for x in auction_links]:
+                auction_links.append((href, txt))
 
-        for a_url in auction_links[:8]:
+        for a_url, a_loc in auction_links[:10]:
             try:
                 page.goto(a_url, wait_until="domcontentloaded", timeout=25000)
-                page.wait_for_timeout(2500)
+                page.wait_for_timeout(2200)
                 a_soup = BeautifulSoup(page.content(), "html.parser")
                 for link in a_soup.select('a[href*="/listing/"]'):
                     title = link.get_text(" ", strip=True)
@@ -265,35 +326,34 @@ def scrape_maxsold(page, keywords: list[str], pickup_zones: list[str]) -> list[d
                         "id": f"maxsold:{lid.group(1) if lid else href}",
                         "source": "MaxSold",
                         "title": title,
+                        "desc": card_text[:250],
                         "price": parse_price(card_text),
-                        "location": "Ontario Pickup",
+                        "location": a_loc[:50],
                         "url": href,
                         "image": (img_el.get("src") or "") if img_el else "",
                     })
             except Exception as exc:
-                print(f"[WARN] MaxSold auction scan skipped ({a_url}): {exc}")
+                print(f"[WARN] MaxSold auction skipped ({a_url}): {exc}")
     except Exception as exc:
         print(f"[WARN] MaxSold index error: {exc}")
     return items
 
 
-def scrape_gcsurplus(page, pickup_zones: list[str]) -> list[dict]:
+def scrape_gcsurplus(page, allowed_cities: list[str]) -> list[dict]:
     items = []
-    url = "https://gcsurplus.ca/mn-eng.cfm?snc=wfsav&vndsld=0"
     try:
-        page.goto(url, wait_until="domcontentloaded", timeout=30000)
-        page.wait_for_timeout(4000)
-        # Click into Commodity 7100: Office furniture and equipment
-        furniture_link = page.locator("a", has_text="Office furniture and equipment").first
-        if furniture_link.count() > 0:
-            furniture_link.click()
-            page.wait_for_timeout(4000)
+        page.goto("https://gcsurplus.ca/mn-eng.cfm?snc=wfsav&vndsld=0", wait_until="domcontentloaded", timeout=30000)
+        page.wait_for_timeout(3500)
+        link = page.locator("a", has_text="Office furniture and equipment").first
+        if link.count() > 0:
+            link.click()
+            page.wait_for_timeout(3500)
             soup = BeautifulSoup(page.content(), "html.parser")
             for a in soup.select('a[href*="lci="]'):
                 title = a.get_text(" ", strip=True)
-                parent_txt = a.find_parent(["tr", "div", "li"]).get_text(" ", strip=True) if a.find_parent(["tr", "div", "li"]) else title
-                lower_txt = parent_txt.lower()
-                if "on" not in lower_txt and not any(z in lower_txt for z in pickup_zones):
+                parent = a.find_parent(["tr", "div", "li"])
+                ptxt = parent.get_text(" ", strip=True) if parent else title
+                if "on" not in ptxt.lower() and not any(z in ptxt.lower() for z in allowed_cities):
                     continue
                 href = urljoin("https://gcsurplus.ca/", a.get("href", ""))
                 lci = re.search(r"lci=([A-Za-z0-9]+)", href)
@@ -301,7 +361,8 @@ def scrape_gcsurplus(page, pickup_zones: list[str]) -> list[dict]:
                     "id": f"gcsurplus:{lci.group(1) if lci else href}",
                     "source": "GCSurplus ON",
                     "title": title or "GCSurplus Office Furniture Lot",
-                    "price": parse_price(parent_txt),
+                    "desc": ptxt[:250],
+                    "price": parse_price(ptxt),
                     "location": "Ontario (Federal Surplus)",
                     "url": href,
                     "image": "",
@@ -311,10 +372,38 @@ def scrape_gcsurplus(page, pickup_zones: list[str]) -> list[dict]:
     return items
 
 
-def evaluate_and_alert(monitor_key: str, cfg: dict, items: list[dict], seen: set, settings: dict) -> int:
+def match_chair_model(text_l: str, mcfg: dict) -> tuple[str, dict | None]:
+    for rule in mcfg.get("model_rules", []):
+        if any(alias in text_l for alias in rule["aliases"]):
+            return "brand", rule
+    if any(k in text_l for k in mcfg.get("combo_keywords", [])):
+        return "combo", {"name": "Desk + Chair Combo (Tier 3)", "cap": mcfg["combo_max_price"], "floor": "Check chair model in combo"}
+    if any(k in text_l for k in mcfg.get("sleeper_keywords", [])):
+        return "sleeper", {"name": "Unlabeled Sleeper (Tier 1)", "cap": mcfg["sleeper_max_price"], "floor": "Verify brand/model in photos"}
+    return "none", None
+
+
+def passes_aeron_size_rule(title: str, desc: str, effective_price: float) -> tuple[bool, str]:
+    """$350 is ONLY a buy at Size C; A/B or unstated size must be strictly under $350."""
+    text = f"{title} {desc}".lower()
+    is_size_c = bool(re.search(r"\bsize\s*c\b|\btype\s*c\b|\baeron\s*c\b", text))
+    is_size_ab = bool(re.search(r"\bsize\s*[ab]\b|\btype\s*[ab]\b|\baeron\s*[ab]\b", text))
+    if effective_price >= 350:
+        if is_size_c:
+            return True, "Size C stated (Try-It buy at $350 cap)"
+        return False, "Aeron >= $350 without Size C stated (watched for drop)"
+    if is_size_c:
+        return True, "Size C under $350"
+    if is_size_ab:
+        return True, "Size A/B under $350 (flip margin check)"
+    return True, "Size unstated (verify A/B/C dot count under rim)"
+
+
+def evaluate_chairs(mcfg: dict, items: list[dict], seen: set, watchlist: dict, settings: dict) -> int:
     sent = 0
     max_alerts = settings.get("max_alerts_per_run", 15)
     use_vision = settings.get("enable_vision_filter", False)
+    geo_tiers = settings.get("geo_tiers", {})
 
     for item in items:
         if sent >= max_alerts:
@@ -323,79 +412,58 @@ def evaluate_and_alert(monitor_key: str, cfg: dict, items: list[dict], seen: set
             continue
 
         title_l = item["title"].lower()
-        if any(bad in title_l for bad in cfg.get("exclude_keywords", [])):
+        desc_l = item.get("desc", "").lower()
+        if any(bad in title_l for bad in mcfg.get("exclude_keywords", [])):
             continue
 
-        is_brand = any(kw in title_l for kw in cfg.get("brand_keywords", []))
-        is_sleeper = any(kw in title_l for kw in cfg.get("sleeper_keywords", []))
-        if not (is_brand or is_sleeper):
+        tier, rule = match_chair_model(f"{title_l} {desc_l}", mcfg)
+        if tier == "none" or not rule:
             continue
 
-        price = item["price"]
-        limit = cfg["max_price"] if is_brand else cfg.get("sleeper_max_price", cfg["max_price"])
-        if price is not None and price > limit:
-            continue
+        raw_price = item["price"]
+        # Bake MaxSold 18% buyer's premium + 13% HST directly into cap enforcement
+        effective_price = (raw_price * 1.18 * 1.13) if (raw_price is not None and item["source"] == "MaxSold") else raw_price
+        cap = rule["cap"]
 
-        ai_note = ""
-        if is_sleeper and not is_brand and use_vision:
-            worth_it, ai_note = vision_screen(monitor_key, item["title"], item.get("image", ""))
-            if not worth_it:
-                seen.add(item["id"])
+        # Handle over-cap targets -> add silently to Reprice Watch instead of alerting
+        if effective_price is not None:
+            if effective_price > cap:
+                if tier == "brand" and effective_price <= cap * mcfg.get("watchlist_max_multiplier", 1.8):
+                    watchlist[item["id"]] = {
+                        "id": item["id"],
+                        "source": item["source"],
+                        "title": item["title"],
+                        "url": item["url"],
+                        "image": item.get("image", ""),
+                        "location": item["location"],
+                        "model": rule["name"],
+                        "cap": cap,
+                        "floor": rule["floor"],
+                        "last_price": round(effective_price, 2),
+                        "added_ts": int(time.time()),
+                    }
                 continue
 
-        price_str = f"${price:.0f} CAD" if price is not None else "Check Price"
-        if item["source"] == "MaxSold" and price is not None:
-            all_in = price * 1.18 * 1.13
-            price_str += f" (~${all_in:.0f} all-in w/ fees+HST)"
+            # Enforce Aeron Size C rule
+            aeron_note = ""
+            if "aeron" in rule["name"].lower():
+                ok, aeron_note = passes_aeron_size_rule(item["title"], item.get("desc", ""), effective_price)
+                if not ok:
+                    watchlist[item["id"]] = {
+                        "id": item["id"],
+                        "source": item["source"],
+                        "title": item["title"],
+                        "url": item["url"],
+                        "image": item.get("image", ""),
+                        "location": item["location"],
+                        "model": rule["name"],
+                        "cap": 349,  # Needs to drop under $350 unless Size C
+                        "floor": rule["floor"],
+                        "last_price": round(effective_price, 2),
+                        "added_ts": int(time.time()),
+                    }
+                    continue
+        else:
+            aeron_note = ""
 
-        body = f"{item['title']}\nPrice: {price_str}\nSource: {item['source']} ({item['location']})"
-        if ai_note:
-            body += f"\nAI Note: {ai_note}"
-
-        send_ntfy(
-            title=f"[{cfg['label']}] {price_str} - {item['source']}",
-            message=body,
-            click_url=item["url"],
-            image_url=item.get("image", ""),
-            tag=cfg.get("ntfy_tag", "moneybag"),
-        )
-        seen.add(item["id"])
-        sent += 1
-    return sent
-
-
-def main() -> None:
-    with open("config.yaml", "r", encoding="utf-8") as f:
-        full_cfg = yaml.safe_load(f)
-
-    settings = full_cfg["settings"]
-    pickup_zones = [z.lower() for z in settings.get("ontario_pickup_zones", [])]
-    seen = load_seen()
-    total_sent = 0
-
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        context = browser.new_context(user_agent=HEADERS["User-Agent"])
-        page = context.new_page()
-
-        for key, mcfg in full_cfg["monitors"].items():
-            found = []
-            found.extend(scrape_kijiji(mcfg.get("kijiji_urls", [])))
-            found.extend(scrape_hibid(page, mcfg.get("hibid_queries", [])))
-            found.extend(scrape_maxsold(page, mcfg.get("maxsold_keywords", []), pickup_zones))
-            if mcfg.get("check_gcsurplus"):
-                found.extend(scrape_gcsurplus(page, pickup_zones))
-
-            # Deduplicate within current run
-            unique_found = list({item["id"]: item for item in found}.values())
-            print(f"[INFO] {key}: scanned {len(unique_found)} unique listings")
-            total_sent += evaluate_and_alert(key, mcfg, unique_found, seen, settings)
-
-        browser.close()
-
-    save_seen(seen)
-    print(f"[DONE] Sent {total_sent} new alerts.")
-
-
-if __name__ == "__main__":
-    main()
+        # Skip generic unlabeled sleepers if visio
