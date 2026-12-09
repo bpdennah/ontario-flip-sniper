@@ -1,89 +1,264 @@
 settings:
-  # Set to true once you add a GEMINI_API_KEY secret to screen cheap generic chairs/card boxes
-  enable_vision_filter: false
+  timezone: "America/Toronto"
+  active_start_hour: 7        # 7am Toronto time
+  active_end_hour: 22         # 10pm Toronto time
+  full_sweep_hours: [9, 17]   # 9am & 5pm: Hamilton + North York + Markham
+  reprice_watch_hours: [12, 19] # Noon & 7pm: check over-cap watchlist for drops
+  max_listing_age_days: 2
   max_alerts_per_run: 15
-  # Cities/regions you are willing to drive to for auction pickups
-  ontario_pickup_zones:
-    - hamilton
-    - burlington
-    - oakville
-    - dundas
-    - ancaster
-    - stoney creek
-    - waterdown
-    - grimsby
-    - st. catharines
-    - niagara
-    - mississauga
-    - milton
-    - cambridge
-    - kitchener
-    - waterloo
-    - guelph
-    - brantford
+  # Set to true after adding a free GEMINI_API_KEY secret to enable Firm/Tentative photo ID
+  enable_vision_filter: false
+
+  # Pickup geography tiers (used to tag alerts & filter MaxSold/GCSurplus)
+  geo_tiers:
+    hamilton_local:
+      - hamilton
+      - dundas
+      - ancaster
+      - stoney creek
+      - waterdown
+      - binbrook
+      - flamborough
+    commute_corridor:
+      - burlington
+      - oakville
+      - mississauga
+      - etobicoke
+      - north york
+      - milton
+    tough_pickup:
+      - markham
+      - toronto
+      - scarborough
+      - kitchener
+      - waterloo
+      - cambridge
+      - guelph
+      - niagara
+      - st. catharines
+      - grimsby
+      - brantford
 
 monitors:
   office_chairs:
     label: "Chair Flip"
     ntfy_tag: "chair"
-    max_price: 200
-    sleeper_max_price: 75
-    # Exact high-margin brands/models (always alerts if under max_price)
-    brand_keywords:
-      - "herman miller"
-      - "aeron"
-      - "mirra"
-      - "embody"
-      - "steelcase"
-      - "gesture"
-      - "leap"
-      - "amia"
-      - "nightingale"
-      - "cxo"
-      - "haworth"
-      - "fern"
-      - "zody"
-      - "soji"
-      - "humanscale"
-      - "allsteel"
-      - "acuity"
-      - "knoll"
-      - "teknion"
-      - "ergocentric"
-    # Generic titles to catch mislabeled steals (best paired with enable_vision_filter: true)
+    sleeper_max_price: 150       # Tier 1 generic/mislabeled chairs ($0–$150)
+    combo_max_price: 250         # Tier 3 desk + chair combos ($0–$250)
+    watchlist_max_multiplier: 1.8 # Track over-cap targets up to 1.8x cap for price drops
+
+    # Exact models, hard ceilings, and quick-sale floors (checked top-to-bottom: specific before general)
+    model_rules:
+      - name: "Steelcase Gesture"
+        aliases: ["gesture"]
+        cap: 400
+        floor: "Flip/Keep (high margin)"
+      - name: "Steelcase Leap V2"
+        aliases: ["leap v2", "leap version 2", "leap 2"]
+        cap: 300
+        floor: "Est. $300–$380"
+      - name: "Steelcase Leap V1"
+        aliases: ["leap v1", "leap version 1", "leap 1"]
+        cap: 150
+        floor: "$180–$200"
+      - name: "Steelcase Leap (Verify V1/V2)"
+        aliases: ["steelcase leap", "leap chair"]
+        cap: 300
+        floor: "V1: $180–$200 (cap $150) | V2: $300+ (cap $300)"
+      - name: "Steelcase Amia"
+        aliases: ["amia"]
+        cap: 150
+        floor: "$200–$250"
+      - name: "Steelcase Think"
+        aliases: ["steelcase think", "think chair", "think v1", "think v2"]
+        cap: 100
+        floor: "$140–$180"
+      - name: "Herman Miller Embody"
+        aliases: ["embody"]
+        cap: 500
+        floor: "Try-It Cap ($500)"
+      - name: "Herman Miller Cosm"
+        aliases: ["cosm"]
+        cap: 400
+        floor: "Try-It Cap ($400)"
+      - name: "Herman Miller Aeron"
+        aliases: ["aeron"]
+        cap: 350
+        floor: "Try-It Cap ($350 Size C only; A/B must be <$350)"
+      - name: "Herman Miller Mirra"
+        aliases: ["mirra"]
+        cap: 150
+        floor: "$180–$250"
+      - name: "Herman Miller Celle"
+        aliases: ["celle"]
+        cap: 150
+        floor: "$150"
+      - name: "Herman Miller Sayl"
+        aliases: ["sayl"]
+        cap: 150
+        floor: "$200–$250"
+      - name: "Herman Miller Lino"
+        aliases: ["lino"]
+        cap: 150
+        floor: "$180–$220"
+      - name: "Herman Miller Verus"
+        aliases: ["verus"]
+        cap: 150
+        floor: "$180–$220"
+      - name: "Nightingale CXO 6200D"
+        aliases: ["cxo", "6200d", "nightingale"]
+        cap: 150
+        floor: "$180"
+      - name: "Haworth Fern"
+        aliases: ["haworth fern", "fern chair"]
+        cap: 150
+        floor: "$250+"
+      - name: "Haworth Zody"
+        aliases: ["zody"]
+        cap: 150
+        floor: "$150–$200"
+      - name: "Haworth Soji"
+        aliases: ["soji"]
+        cap: 150
+        floor: "$150–$200"
+      - name: "Humanscale Freedom (Verify High-Back)"
+        aliases: ["humanscale freedom", "freedom chair", "freedom headrest"]
+        cap: 300
+        floor: "High-back only ($300 cap)"
+      - name: "Teknion/Okamura Contessa"
+        aliases: ["contessa"]
+        cap: 150
+        floor: "Try-It Range ($50–$150)"
+      # Brand-only catch-alls (seller wrote "Herman Miller chair" with no model)
+      - name: "Herman Miller (Verify Model)"
+        aliases: ["herman miller"]
+        cap: 350
+        floor: "Check model cap before buying"
+      - name: "Steelcase (Verify Model)"
+        aliases: ["steelcase"]
+        cap: 300
+        floor: "Check model cap (Avoid Series 1)"
+      - name: "Haworth (Verify Fern/Zody/Soji)"
+        aliases: ["haworth"]
+        cap: 150
+        floor: "$150–$200 (Skip Very/X99)"
+
     sleeper_keywords:
       - "mesh office chair"
       - "ergonomic office chair"
+      - "ergonomic chair"
       - "commercial office chair"
+      - "task chair"
+      - "office chair"
+
+    combo_keywords:
+      - "desk and chair"
+      - "desk & chair"
+      - "desk with chair"
+      - "desk + chair"
+      - "office set"
+
     exclude_keywords:
+      - "series 1"
+      - "haworth very"
+      - "very chair"
+      - "very task"
+      - "x99"
+      - "diffrient"
+      - "humanscale liberty"
+      - "liberty chair"
+      - "humanscale smart"
+      - "smart chair"
+      - "world chair"
+      - "hyken"
+      - "dexley"
+      - "staples"
+      - "ikea"
+      - "wayfair"
+      - "gaming"
+      - "racing"
+      - "bucket seat"
+      - "bar stool"
+      - "drafting stool"
+      - "stool"
+      - "guest chair"
+      - "meeting chair"
+      - "visitor chair"
+      - "waiting room"
+      - "dining chair"
+      - "accent chair"
+      - "arm pads"
+      - "armpad"
+      - "casters only"
+      - "wheels only"
+      - "cylinder only"
+      - "parts only"
+      - "headrest only"
       - "wanted"
       - "wtb"
       - "iso"
-      - "gaming chair"
-      - "ikea"
-      - "staples"
-      - "bar stool"
-      - "dining chair"
-      - "arm pads only"
-      - "casters only"
-    kijiji_urls:
-      # Hamilton & nearby Kijiji search URLs (paste any Kijiji URL from your phone browser here)
-      - "https://www.kijiji.ca/b-chair-recliner/hamilton/office-chair/k0c245l80014"
+      - "buying"
+
+    # Brand queries ALWAYS run first (Hamilton + QEW corridor hourly)
+    kijiji_brand_hamilton:
       - "https://www.kijiji.ca/b-hamilton/herman-miller/k0l80014"
       - "https://www.kijiji.ca/b-hamilton/steelcase/k0l80014"
+      - "https://www.kijiji.ca/b-hamilton/haworth/k0l80014"
+      - "https://www.kijiji.ca/b-hamilton/nightingale-chair/k0l80014"
+      - "https://www.kijiji.ca/b-hamilton/humanscale/k0l80014"
+      - "https://www.kijiji.ca/b-hamilton/contessa-chair/k0l80014"
+      - "https://www.kijiji.ca/b-oakville-halton-region/herman-miller/k0l1700277"
+      - "https://www.kijiji.ca/b-oakville-halton-region/steelcase/k0l1700277"
+      - "https://www.kijiji.ca/b-mississauga-peel-region/herman-miller/k0l1700276"
+      - "https://www.kijiji.ca/b-mississauga-peel-region/steelcase/k0l1700276"
+
+    # Generic sleepers & Tier 3 combos (Hamilton + Halton hourly, runs AFTER brands)
+    kijiji_generic_hamilton:
+      - "https://www.kijiji.ca/b-chair-recliner/hamilton/office-chair/k0c245l80014"
       - "https://www.kijiji.ca/b-chair-recliner/oakville-halton-region/office-chair/k0c245l1700277"
-    hibid_queries:
-      - "herman miller"
-      - "steelcase"
-      - "nightingale chair"
-      - "office chair"
-    maxsold_keywords:
+      - "https://www.kijiji.ca/b-hamilton/desk-and-chair/k0l80014"
+
+    # Full 3-centre GTA / North York / Markham sweep (runs at 9am & 5pm Toronto time)
+    kijiji_brand_gta:
+      - "https://www.kijiji.ca/b-gta-greater-toronto-area/herman-miller/k0l1700272"
+      - "https://www.kijiji.ca/b-gta-greater-toronto-area/steelcase/k0l1700272"
+      - "https://www.kijiji.ca/b-gta-greater-toronto-area/haworth/k0l1700272"
+      - "https://www.kijiji.ca/b-gta-greater-toronto-area/nightingale-cxo/k0l1700272"
+      - "https://www.kijiji.ca/b-gta-greater-toronto-area/humanscale-freedom/k0l1700272"
+      - "https://www.kijiji.ca/b-markham-york-region/herman-miller/k0l1700274"
+      - "https://www.kijiji.ca/b-markham-york-region/steelcase/k0l1700274"
+
+    kijiji_generic_gta:
+      - "https://www.kijiji.ca/b-chair-recliner/markham-york-region/office-chair/k0c245l1700274"
+      - "https://www.kijiji.ca/b-chair-recliner/city-of-toronto/office-chair/k0c245l1700273"
+
+    hibid_brand_queries:
       - "herman miller"
       - "steelcase"
       - "nightingale"
       - "haworth"
+      - "humanscale"
+      - "contessa"
+    hibid_generic_queries:
+      - "ergonomic office chair"
+      - "mesh office chair"
+
+    maxsold_keywords:
+      - "herman miller"
+      - "aeron"
+      - "mirra"
+      - "steelcase"
+      - "leap"
+      - "gesture"
+      - "amia"
+      - "nightingale"
+      - "haworth"
+      - "humanscale"
+      - "contessa"
       - "ergonomic chair"
       - "mesh office chair"
+      - "desk and chair"
+
     check_gcsurplus: true
 
   cards_and_retro:
