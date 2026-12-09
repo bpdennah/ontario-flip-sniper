@@ -85,12 +85,18 @@ def parse_price(raw, is_cents: bool = False) -> float | None:
         return None
     if isinstance(raw, (int, float)):
         return float(raw) / 100.0 if is_cents else float(raw)
-    text = str(raw).replace(",", "")
-    if "free" in text.lower():
+    text = str(raw).replace(",", "").strip()
+    if not text:
+        return None
+    # Allow pure numeric strings (e.g. meta tags like "150.00")
+    if re.fullmatch(r"\d+(?:\.\d{1,2})?", text):
+        return float(text)
+    # Match only an exact "Free" label (ignores "smoke free" / "pet free")
+    if re.fullmatch(r"free", text, flags=re.IGNORECASE):
         return 0.0
-    m = re.search(r"\$?\s*(\d+(?:\.\d{1,2})?)", text)
+    # Require a $ sign in mixed text so "PSA 9", "1st ed", or "Leap V2" are never read as prices
+    m = re.search(r"\$\s*(\d+(?:\.\d{1,2})?)", text)
     return float(m.group(1)) if m else None
-
 
 def is_within_age(iso_date: str | None, max_days: int) -> bool:
     if not iso_date:
@@ -174,54 +180,87 @@ def vision_screen_chair(title: str, price_str: str, image_url: str) -> dict | No
         print(f"[WARN] Chair vision skipped: {exc}")
         return None
 
+def extract_kijiji_from_next_data(data: dict, max_age_days: int) -> tuple[bool, list[dict]]:
+    """Parse Kijiji's __APOLLO_STATE__ JSON. Returns (found_schema, listings)."""
+    apollo = data.get("props", {}).get("pageProps", {}).get("__APOLLO_STATE__")
+    if not isinstance(apollo, dict) or not apollo:
+        return False, []
 
-def extract_kijiji_from_next_data(node, results: list, max_age_days: int) -> None:
-    if isinstance(node, dict):
-        url = node.get("url") or node.get("seoUrl") or ""
-        title = node.get("title")
-        if isinstance(title, str) and isinstance(url, str) and "/v-" in url:
-            if not is_within_age(node.get("activationDate"), max_age_days):
-                return
+    raw_listings = []
+    root = apollo.get("ROOT_QUERY", {})
+    srp = next((v for k, v in root.items() if k.startswith("searchResultsPageByUrl") and isinstance(v, dict)), None)
+    if srp and isinstance(srp.get("results"), dict):
+        res_obj = srp["results"]
+        main_refs = next((v for k, v in res_obj.items() if k.startswith("mainListings") and isinstance(v, list)), [])
+        for ref in main_refs:
+            if isinstance(ref, dict) and ref.get("__ref") in apollo:
+                raw_listings.append(apollo[ref["__ref"]])
 
-            price_obj = node.get("price")
-            if isinstance(price_obj, dict):
-                if price_obj.get("formattedAmount"):
-                    price_val = parse_price(price_obj.get("formattedAmount"))
-                else:
-                    price_val = parse_price(price_obj.get("amount"), is_cents=True)
-            else:
-                price_val = parse_price(price_obj)
+    if not raw_listings:
+        for k, v in apollo.items():
+            if k.startswith("StandardListing:") and isinstance(v, dict):
+                raw_listings.append(v)
 
-            img = ""
-            imgs = node.get("imageUrls") or node.get("media") or []
-            if isinstance(imgs, list) and imgs:
-                first = imgs[0]
-                img = first if isinstance(first, str) else first.get("href", "") if isinstance(first, dict) else ""
+    results = []
+    for node in raw_listings:
+        if node.get("adSource") == "TOP_AD":
+            continue
+        flags = node.get("flags")
+        if isinstance(flags, dict) and flags.get("topAd"):
+            continue
 
-            loc = ""
-            loc_obj = node.get("location")
-            if isinstance(loc_obj, dict):
-                loc = loc_obj.get("name", "")
-            elif isinstance(loc_obj, str):
-                loc = loc_obj
+        post_date = node.get("sortingDate") or node.get("activationDate")
+        if not is_within_age(post_date, max_age_days):
+            continue
 
-            full_url = url if url.startswith("http") else urljoin("https://www.kijiji.ca", url)
-            ad_id = str(node.get("id") or full_url.rstrip("/").split("/")[-1])
-            results.append({
-                "id": f"kijiji:{ad_id}",
-                "source": "Kijiji",
-                "title": title.strip(),
-                "desc": str(node.get("description") or "")[:300],
-                "price": price_val,
-                "location": loc or "Ontario",
-                "url": full_url,
-                "image": img,
-            })
-        for v in node.values():
-            extract_kijiji_from_next_data(v, results, max_age_days)
-    elif isinstance(node, list):
-        for item in node:
-            extract_kijiji_from_next_data(item, results, max_age_days)
+        title = str(node.get("title") or "").strip()
+        url = str(node.get("url") or node.get("seoUrl") or "").strip()
+        if not title or not url:
+            continue
+
+        price_obj = node.get("price")
+        price_val = None
+        if isinstance(price_obj, dict):
+            ptype = str(price_obj.get("type") or "").upper()
+            if ptype == "FREE":
+                price_val = 0.0
+            elif price_obj.get("amount") is not None:
+                price_val = float(price_obj["amount"]) / 100.0
+            elif price_obj.get("formattedAmount"):
+                price_val = parse_price(price_obj["formattedAmount"])
+        else:
+            price_val = parse_price(price_obj)
+
+        img = ""
+        imgs = node.get("imageUrls") or node.get("media") or []
+        if isinstance(imgs, list) and imgs:
+            first = imgs[0]
+            if isinstance(first, str):
+                img = first
+            elif isinstance(first, dict):
+                img = first.get("href") or first.get("url") or ""
+
+        loc = ""
+        loc_obj = node.get("location")
+        if isinstance(loc_obj, dict):
+            loc = loc_obj.get("name", "")
+        elif isinstance(loc_obj, str):
+            loc = loc_obj
+
+        full_url = url if url.startswith("http") else urljoin("https://www.kijiji.ca", url)
+        ad_id = str(node.get("id") or full_url.rstrip("/").split("/")[-1])
+        results.append({
+            "id": f"kijiji:{ad_id}",
+            "source": "Kijiji",
+            "title": title,
+            "desc": str(node.get("description") or "")[:300],
+            "price": price_val,
+            "location": loc or "Ontario",
+            "url": full_url,
+            "image": img,
+        })
+
+    return True, results
 
 
 def scrape_kijiji(urls: list[str], max_age_days: int) -> list[dict]:
@@ -234,26 +273,33 @@ def scrape_kijiji(urls: list[str], max_age_days: int) -> list[dict]:
                 continue
             soup = BeautifulSoup(resp.text, "html.parser")
             script = soup.find("script", id="__NEXT_DATA__")
+            parsed_next_data = False
             found_here = []
             if script and script.string:
-                extract_kijiji_from_next_data(json.loads(script.string), found_here, max_age_days)
-            if not found_here:
-                for a in soup.select('a[href*="/v-"]'):
+                parsed_next_data, found_here = extract_kijiji_from_next_data(json.loads(script.string), max_age_days)
+
+            # Only fall back to HTML if __NEXT_DATA__ wasn't present (not when age filter returned 0)
+            if not parsed_next_data:
+                for card in soup.select('[data-testid="listing-card"], li[data-testid^="listing-card"]'):
+                    a = card.select_one('a[href*="/v-"]')
+                    if not a:
+                        continue
                     title = a.get_text(" ", strip=True)
-                    href = a.get("href", "")
                     if len(title) < 4:
                         continue
-                    full_url = urljoin("https://www.kijiji.ca", href)
-                    parent_text = a.parent.get_text(" ", strip=True) if a.parent else ""
+                    full_url = urljoin("https://www.kijiji.ca", a.get("href", ""))
+                    price_el = card.select_one('[data-testid="listing-price"]')
+                    loc_el = card.select_one('[data-testid="listing-location"]')
+                    img_el = card.select_one("img")
                     found_here.append({
                         "id": f"kijiji:{full_url.rstrip('/').split('/')[-1]}",
                         "source": "Kijiji",
                         "title": title,
                         "desc": "",
-                        "price": parse_price(parent_text),
-                        "location": "Ontario",
+                        "price": parse_price(price_el.get_text(" ", strip=True)) if price_el else None,
+                        "location": loc_el.get_text(" ", strip=True) if loc_el else "Ontario",
                         "url": full_url,
-                        "image": "",
+                        "image": (img_el.get("src") or "") if img_el else "",
                     })
             items.extend(found_here)
             time.sleep(1.2)
@@ -626,9 +672,13 @@ def main() -> None:
     now_local = datetime.now(tz)
     is_manual = EVENT_NAME == "workflow_dispatch"
 
-    if not is_manual and not (settings["active_start_hour"] <= now_local.hour <= settings["active_end_hour"]):
-        print(f"[QUIET] {now_local.strftime('%H:%M %Z')} is outside 7am–10pm active window. Exiting.")
+    now_mins = now_local.hour * 60 + now_local.minute
+    start_mins = settings.get("active_start_hour", 7) * 60
+    end_mins = settings.get("active_end_hour", 21) * 60 + settings.get("active_end_minute", 30)
+    if not is_manual and not (start_mins <= now_mins <= end_mins):
+        print(f"[QUIET] {now_local.strftime('%H:%M %Z')} is outside 7:00am–9:30pm active window. Exiting.")
         return
+        
 
     run_full_3centre = is_manual or (now_local.hour in settings.get("full_sweep_hours", [9, 17]))
     run_reprice = is_manual or (now_local.hour in settings.get("reprice_watch_hours", [12, 19]))
